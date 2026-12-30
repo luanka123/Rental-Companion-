@@ -1,9 +1,8 @@
-import React, { useState, useEffect, createContext, useContext, Component } from 'react';
+import React, { useState, useEffect, useRef, createContext, useContext, Component } from 'react';
 import { Routes, Route, Link, useSearchParams, useParams, useNavigate } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
 import { CheckCircle2, MessageCircle, MapPin, Camera, AlertTriangle, Fuel, ArrowRight, Check, User, LogOut, X, Mail, Lock, UserPlus, Languages, Car, Users, Settings, LayoutDashboard, ClipboardList, ExternalLink, Copy, Trash2, Download, ChevronDown, ChevronUp, TrendingUp, Map as MapIcon, Search, RotateCcw } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { GoogleGenAI } from "@google/genai";
 import { auth, db, googleProvider } from './firebase';
 import { onAuthStateChanged, signInWithPopup, signOut, createUserWithEmailAndPassword, signInWithEmailAndPassword, User as FirebaseUser } from 'firebase/auth';
 import { 
@@ -26,6 +25,7 @@ import {
 import { QRCodeSVG } from 'qrcode.react';
 import EXIF from 'exif-js';
 import { translateText, detectLanguage } from './services/geminiService';
+import { creaAccesso, profiloPubblico, chiaveAccesso, soloCifre } from './services/accessoCliente';
 import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip } from 'recharts';
 
 // --- Error Handling ---
@@ -377,7 +377,7 @@ const AuthModal: React.FC<{ isOpen: boolean; onClose: () => void }> = ({ isOpen,
 
 // --- Components ---
 
-const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rentalUid: string, sessionId: string, sender: 'customer' | 'rental', showCustomerCard?: boolean }) => {
+const Chat = ({ rentalUid, sessionId, sender, accesso, showCustomerCard = false }: { rentalUid: string, sessionId: string, sender: 'customer' | 'rental', accesso?: string, showCustomerCard?: boolean }) => {
   const [messages, setMessages] = useState<any[]>([]);
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
@@ -385,7 +385,8 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
   const [customerInfo, setCustomerInfo] = useState<any>(null);
 
   useEffect(() => {
-    if (sessionId) {
+    // L'elenco dei noleggi è visibile solo all'agenzia
+    if (sessionId && sender === 'rental') {
       const q = query(
         collection(db, 'rentals'),
         where('rentalUid', '==', rentalUid),
@@ -401,15 +402,18 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
       });
       return () => unsubscribe();
     }
-  }, [rentalUid, sessionId]);
+  }, [rentalUid, sessionId, sender]);
 
   useEffect(() => {
-    // Query for both the provided rentalUid and demo-uid for testing
-    const q = query(
-      collection(db, 'chats'),
-      where('rentalUid', 'in', [rentalUid, 'demo-uid']),
-      where('sessionId', '==', sessionId)
-    );
+    // Il cliente legge solo la propria copia della chat, l'agenzia tutte le sue
+    if (sender === 'customer' && !accesso) return;
+    const q = sender === 'customer'
+      ? query(collection(db, 'accessiCliente', accesso!, 'chats'))
+      : query(
+          collection(db, 'chats'),
+          where('rentalUid', '==', rentalUid),
+          where('sessionId', '==', sessionId)
+        );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const msgs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as any[];
@@ -426,7 +430,7 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
     });
 
     return () => unsubscribe();
-  }, [rentalUid, sessionId]);
+  }, [rentalUid, sessionId, sender, accesso]);
 
   const handleSendMessage = async () => {
     const textToSend = inputText.trim();
@@ -437,7 +441,7 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
 
     try {
       console.log("Chat: Detecting language for", textToSend);
-      const originalLang = await detectLanguage(textToSend);
+      const originalLang = await detectLanguage(textToSend, sender === 'customer' ? accesso : undefined);
       console.log("Chat: Detected language:", originalLang);
       
       let targetLang = 'it'; // Default target is Italian (for the rental)
@@ -459,10 +463,12 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
 
       if (cleanOriginalLang !== cleanTargetLang) {
         console.log(`Chat: Translating from ${cleanOriginalLang} to ${cleanTargetLang}`);
-        translatedText = await translateText(textToSend, targetLang);
+        translatedText = await translateText(textToSend, targetLang, sender === 'customer' ? accesso : undefined);
       }
 
-      await addDoc(collection(db, 'chats'), {
+      // Stesso messaggio in due posti: archivio dell'agenzia e copia leggibile dal cliente
+      const chiave = accesso || customerInfo?.accesso;
+      const messaggio = {
         sender,
         rentalUid,
         sessionId,
@@ -470,8 +476,14 @@ const Chat = ({ rentalUid, sessionId, sender, showCustomerCard = false }: { rent
         translatedText,
         originalLang: cleanOriginalLang,
         targetLang: cleanTargetLang,
-        timestamp: serverTimestamp()
-      });
+        timestamp: serverTimestamp(),
+        ...(chiave ? { accesso: chiave } : {})
+      };
+      const batch = writeBatch(db);
+      const messaggioRef = doc(collection(db, 'chats'));
+      batch.set(messaggioRef, messaggio);
+      if (chiave) batch.set(doc(db, 'accessiCliente', chiave, 'chats', messaggioRef.id), messaggio);
+      await batch.commit();
     } catch (err: any) {
       console.error("Chat: Send error", err);
       setError("Errore nell'invio del messaggio.");
@@ -687,17 +699,12 @@ const CustomerCheckIn = () => {
     setLoading(true);
     setResult(null);
     try {
-      const q = query(
-        collection(db, 'rentals'),
-        where('carPlate', '==', plate.toUpperCase()),
-        where('customerPhone', '==', phone),
-        where('status', '==', 'active'),
-        limit(1)
-      );
-      const snap = await getDocs(q);
-      if (!snap.empty) {
-        const rental = snap.docs[0].data();
-        const ownerSnap = await getDoc(doc(db, 'users', rental.ownerUid));
+      const snap = await getDoc(doc(db, 'accessiCliente', chiaveAccesso(plate, phone)));
+      if (snap.exists() && snap.data().status === 'active') {
+        const rental = snap.data();
+        const ownerSnap = await getDoc(doc(db, 'profiliPubblici', rental.rentalUid));
+        localStorage.setItem('rental_customer_phone', soloCifre(phone));
+        localStorage.setItem('rental_customer_plate', rental.targaChiave);
         setResult({ ...rental, owner: ownerSnap.data() });
       } else {
         alert("Nessun noleggio attivo trovato con questi dati.");
@@ -732,7 +739,7 @@ const CustomerCheckIn = () => {
           </div>
         </div>
         <Link 
-          to={`/demo/${result.owner?.airport}?rent=${encodeURIComponent(result.owner?.rentName)}&wa=${result.owner?.whatsapp}&uid=${result.ownerUid}`}
+          to={`/demo/${result.owner?.airport}?rent=${encodeURIComponent(result.owner?.rentName)}&wa=${result.owner?.whatsapp}&uid=${result.rentalUid}`}
           className="w-full bg-blue-600 text-white py-4 rounded-2xl font-bold flex items-center justify-center gap-2 hover:bg-blue-700 transition-all shadow-lg shadow-blue-100"
         >
           Accedi alla tua Guida <ArrowRight size={20} />
@@ -984,6 +991,23 @@ const LandingPage = () => {
   );
 };
 
+const FormIdentificazione = ({ etichetta, onInvia }: { etichetta: string, onInvia: (targa: string, telefono: string) => void }) => {
+  const [targa, setTarga] = useState('');
+  const [telefono, setTelefono] = useState('');
+  const stile = "w-full px-4 py-3 rounded-2xl bg-gray-50 border border-gray-100 outline-none focus:ring-2 focus:ring-blue-500 text-center";
+  return (
+    <form
+      className="space-y-4"
+      onSubmit={(e) => { e.preventDefault(); onInvia(targa, telefono); }}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
+      <input type="text" required aria-label="Targa dell'auto" placeholder="Targa dell'auto" className={stile} value={targa} onChange={e => setTarga(e.target.value.toUpperCase())} />
+      <input type="tel" required aria-label="Numero di telefono" placeholder="Il tuo numero di telefono" className={stile} value={telefono} onChange={e => setTelefono(e.target.value)} />
+      <button type="submit" className="w-full bg-blue-600 text-white py-3 rounded-2xl font-bold hover:bg-blue-700 transition-all">{etichetta}</button>
+    </form>
+  );
+};
+
 const DemoPage = () => {
   const { user } = useAuth();
   const { t } = useTranslation();
@@ -1001,7 +1025,7 @@ const DemoPage = () => {
   useEffect(() => {
     if (rentalUid && rentalUid !== 'demo-uid') {
       const fetchProfile = async () => {
-        const docSnap = await getDoc(doc(db, 'users', rentalUid));
+        const docSnap = await getDoc(doc(db, 'profiliPubblici', rentalUid));
         if (docSnap.exists()) {
           setRentalProfile(docSnap.data());
         }
@@ -1011,46 +1035,43 @@ const DemoPage = () => {
   }, [rentalUid]);
 
   const [customerPhone, setCustomerPhone] = useState(() => localStorage.getItem('rental_customer_phone') || '');
-  const [sessionId, setSessionId] = useState(() => {
-    const saved = localStorage.getItem('rental_session_id');
-    if (saved) return saved;
-    return ''; // Wait for phone
-  });
+  const [customerPlate, setCustomerPlate] = useState(() => localStorage.getItem('rental_customer_plate') || '');
+  const accesso = customerPhone && customerPlate ? chiaveAccesso(customerPlate, customerPhone) : '';
+  // La chat si apre solo se targa e telefono corrispondono a un noleggio attivo
+  const sessionId = activeRentals.length > 0 ? customerPhone : '';
 
   useEffect(() => {
-    if (rentalUid && customerPhone) {
-      setLoadingRentals(true);
-      const q = query(
-        collection(db, 'rentals'),
-        where('rentalUid', '==', rentalUid),
-        where('customerPhone', '==', customerPhone),
-        where('status', '==', 'active')
-      );
-
-      const unsubscribe = onSnapshot(q, (snapshot) => {
-        const rs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-        setActiveRentals(rs);
-        if (rs.length === 1) {
-          setSelectedRental(rs[0]);
-        } else if (rs.length === 0) {
-          setSelectedRental(null);
-        }
-        setLoadingRentals(false);
-      });
-      return () => unsubscribe();
+    if (!accesso) {
+      setActiveRentals([]);
+      setSelectedRental(null);
+      return;
     }
-  }, [rentalUid, customerPhone]);
+    setLoadingRentals(true);
+    return onSnapshot(doc(db, 'accessiCliente', accesso), (snapshot) => {
+      const dati = snapshot.data();
+      const valido = dati && dati.status === 'active' && dati.rentalUid === rentalUid;
+      const noleggio = valido ? { ...dati, id: dati.rentalId } : null;
+      setActiveRentals(noleggio ? [noleggio] : []);
+      setSelectedRental(noleggio);
+      setLoadingRentals(false);
+    }, (err) => {
+      console.error("DemoPage: accesso non riuscito", err);
+      setActiveRentals([]);
+      setSelectedRental(null);
+      setLoadingRentals(false);
+    });
+  }, [rentalUid, accesso]);
 
-  const handleStartChat = (phone: string) => {
-    const cleanPhone = phone.trim().replace(/\D/g, '');
-    if (cleanPhone.length < 8) {
-      alert("Inserisci un numero di telefono valido.");
+  const handleStartChat = (plate: string, phone: string) => {
+    const cleanPhone = soloCifre(phone);
+    if (cleanPhone.length < 8 || !plate.trim()) {
+      alert("Inserisci la targa dell'auto e un numero di telefono valido.");
       return;
     }
     setCustomerPhone(cleanPhone);
-    setSessionId(cleanPhone);
+    setCustomerPlate(plate);
     localStorage.setItem('rental_customer_phone', cleanPhone);
-    localStorage.setItem('rental_session_id', cleanPhone);
+    localStorage.setItem('rental_customer_plate', plate);
   };
 
   const [isChatOpen, setIsChatOpen] = useState(false);
@@ -1077,10 +1098,12 @@ const DemoPage = () => {
     if (!selectedRental) return;
     setIsReturning(true);
     try {
-      await updateDoc(doc(db, 'rentals', selectedRental.id), {
-        returned: true,
-        customerNotes: customerReturnNotes,
-      });
+      // Le due scritture vanno insieme: le regole accettano la prima solo grazie alla seconda
+      const riconsegna = { returned: true, customerNotes: customerReturnNotes.slice(0, 2000) };
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'rentals', selectedRental.id), riconsegna);
+      batch.update(doc(db, 'accessiCliente', accesso), { ...riconsegna, rev: selectedRental.rev + 1 });
+      await batch.commit();
       alert("Richiesta di riconsegna inviata! Grazie.");
     } catch (err) {
       console.error(err);
@@ -1110,35 +1133,14 @@ const DemoPage = () => {
       </div>
 
       <div className="max-w-md mx-auto px-4 -mt-6 space-y-6">
-        {!customerPhone ? (
+        {!accesso ? (
           <section className="bg-white rounded-3xl p-8 shadow-xl border border-gray-100 text-center">
             <div className="w-16 h-16 bg-blue-100 text-blue-600 rounded-full flex items-center justify-center mx-auto mb-6">
               <User size={32} />
             </div>
             <h2 className="text-2xl font-bold mb-4">Identificati</h2>
-            <p className="text-gray-500 mb-8 text-sm">Inserisci il numero di telefono usato per il noleggio per accedere alla tua guida personalizzata.</p>
-            <div className="space-y-4">
-              <input 
-                type="tel" 
-                placeholder="Il tuo numero di telefono"
-                className="w-full px-6 py-4 rounded-2xl bg-gray-50 border border-gray-100 outline-none focus:ring-2 focus:ring-blue-500 text-lg text-center"
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    handleStartChat((e.target as HTMLInputElement).value);
-                  }
-                  e.stopPropagation();
-                }}
-              />
-              <button 
-                onClick={(e) => {
-                  const input = (e.currentTarget.previousSibling as HTMLInputElement);
-                  handleStartChat(input.value);
-                }}
-                className="w-full bg-blue-600 text-white py-4 rounded-2xl font-bold text-lg hover:bg-blue-700 transition-all shadow-lg shadow-blue-100"
-              >
-                Accedi
-              </button>
-            </div>
+            <p className="text-gray-500 mb-8 text-sm">Inserisci la targa dell'auto e il numero di telefono usato per il noleggio per accedere alla tua guida personalizzata.</p>
+            <FormIdentificazione etichetta="Accedi" onInvia={handleStartChat} />
           </section>
         ) : loadingRentals ? (
           <div className="flex justify-center py-20">
@@ -1169,15 +1171,17 @@ const DemoPage = () => {
               <AlertTriangle size={32} />
             </div>
             <h2 className="text-xl font-bold mb-2">{t('demo.noRentals')}</h2>
-            <p className="text-gray-500 mb-8 text-sm">Non abbiamo trovato noleggi attivi per il numero <strong>{customerPhone}</strong>.</p>
+            <p className="text-gray-500 mb-8 text-sm">Non abbiamo trovato noleggi attivi per la targa <strong>{customerPlate}</strong> e il numero <strong>{customerPhone}</strong>.</p>
             <button 
               onClick={() => {
                 setCustomerPhone('');
+                setCustomerPlate('');
                 localStorage.removeItem('rental_customer_phone');
+                localStorage.removeItem('rental_customer_plate');
               }}
               className="text-blue-600 font-bold hover:underline"
             >
-              Prova con un altro numero
+              Riprova con altri dati
             </button>
           </section>
         ) : (
@@ -1406,31 +1410,12 @@ const DemoPage = () => {
               className="mb-2"
             >
               {sessionId ? (
-                <Chat rentalUid={rentalUid} sessionId={sessionId} sender="customer" />
+                <Chat rentalUid={rentalUid} sessionId={sessionId} sender="customer" accesso={accesso} />
               ) : (
                 <div className="bg-white p-6 rounded-3xl shadow-2xl border border-gray-100 w-80">
                   <h3 className="font-bold mb-4">Identificati per chattare</h3>
-                  <p className="text-xs text-gray-500 mb-4">Inserisci il numero di telefono usato per il noleggio per collegarti all'assistenza.</p>
-                  <input 
-                    type="tel" 
-                    placeholder="Il tuo numero di telefono"
-                    className="w-full px-4 py-3 rounded-2xl bg-gray-50 border border-gray-100 outline-none focus:ring-2 focus:ring-blue-500 mb-4"
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        handleStartChat((e.target as HTMLInputElement).value);
-                      }
-                      e.stopPropagation();
-                    }}
-                  />
-                  <button 
-                    onClick={(e) => {
-                      const input = (e.currentTarget.previousSibling as HTMLInputElement);
-                      handleStartChat(input.value);
-                    }}
-                    className="w-full bg-blue-600 text-white py-3 rounded-2xl font-bold hover:bg-blue-700 transition-all"
-                  >
-                    Inizia Chat
-                  </button>
+                  <p className="text-xs text-gray-500 mb-4">Inserisci targa e numero di telefono del noleggio per collegarti all'assistenza.</p>
+                  <FormIdentificazione etichetta="Inizia Chat" onInvia={handleStartChat} />
                 </div>
               )}
             </motion.div>
@@ -1489,6 +1474,7 @@ const Dashboard = () => {
         const batch = writeBatch(db);
         for (const rental of toArchive) {
           batch.update(doc(db, 'rentals', rental.id), { status: 'archived' });
+          if (rental.accesso) batch.update(doc(db, 'accessiCliente', rental.accesso), { status: 'archived' });
           if (rental.carId) {
             batch.update(doc(db, 'cars', rental.carId), { status: 'available' });
           }
@@ -1503,6 +1489,28 @@ const Dashboard = () => {
       archiveExpired();
     }
   }, [rentals, user]);
+
+  // Noleggi e profili creati prima di questa versione: crea l'accesso del cliente e il profilo pubblico
+  const accessiSistemati = useRef(new Set<string>());
+  useEffect(() => {
+    if (!user) return;
+    rentals
+      .filter(r => r.status === 'active' && !r.accesso && new Date(r.endDate) >= new Date() && !accessiSistemati.current.has(r.id))
+      .forEach(r => {
+        accessiSistemati.current.add(r.id);
+        const { chiave, dati } = creaAccesso(r.id, r);
+        const batch = writeBatch(db);
+        batch.update(doc(db, 'rentals', r.id), { accesso: chiave });
+        batch.set(doc(db, 'accessiCliente', chiave), dati);
+        batch.commit().catch(err => console.error("Dashboard: accesso cliente non creato", err));
+      });
+  }, [rentals, user]);
+
+  useEffect(() => {
+    if (!user || !(profile as any)?.rentName) return;
+    setDoc(doc(db, 'profiliPubblici', user.uid), profiloPubblico(profile))
+      .catch(err => console.error("Dashboard: profilo pubblico non aggiornato", err));
+  }, [user, profile]);
 
   console.log("Dashboard: Rendering...", { user: user?.email, profile: !!profile, loading });
 
@@ -1656,11 +1664,7 @@ const Dashboard = () => {
 
   useEffect(() => {
     if (!user) return;
-    // Query for both user's chats and demo chats for testing
-    const q = query(
-      collection(db, 'chats'),
-      where('rentalUid', 'in', [user.uid, 'demo-uid'])
-    );
+    const q = query(collection(db, 'chats'), where('rentalUid', '==', user.uid));
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const sessions = new Map();
@@ -1704,6 +1708,7 @@ const Dashboard = () => {
         ztlInfo,
         pois
       }, { merge: true });
+      await setDoc(doc(db, 'profiliPubblici', user.uid), profiloPubblico(config));
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err) {
@@ -1738,7 +1743,11 @@ const Dashboard = () => {
     setError(null);
     try {
       console.log("Dashboard: Eliminazione noleggio...", rentalId);
-      await deleteDoc(doc(db, 'rentals', rentalId));
+      const noleggio = rentals.find(r => r.id === rentalId);
+      const batch = writeBatch(db);
+      batch.delete(doc(db, 'rentals', rentalId));
+      if (noleggio?.accesso && noleggio.status === 'active') batch.delete(doc(db, 'accessiCliente', noleggio.accesso));
+      await batch.commit();
       if (carId) {
         console.log("Dashboard: Ripristino stato auto...", carId);
         await updateDoc(doc(db, 'cars', carId), { status: 'available' });
@@ -1769,8 +1778,10 @@ const Dashboard = () => {
         return;
       }
       const batch = writeBatch(db);
-      snapshot.docs.forEach(doc => {
-        batch.delete(doc.ref);
+      snapshot.docs.forEach(d => {
+        batch.delete(d.ref);
+        const chiave = d.data().accesso;
+        if (chiave) batch.delete(doc(db, 'accessiCliente', chiave, 'chats', d.id));
       });
       await batch.commit();
       console.log("Dashboard: Chat eliminata");
@@ -1988,7 +1999,12 @@ const Dashboard = () => {
       };
 
       console.log("handleAddRental: Salvataggio noleggio...", rentalData);
-      const docRef = await addDoc(collection(db, 'rentals'), rentalData);
+      const docRef = doc(collection(db, 'rentals'));
+      const { chiave, dati } = creaAccesso(docRef.id, rentalData);
+      const batch = writeBatch(db);
+      batch.set(docRef, { ...rentalData, accesso: chiave });
+      batch.set(doc(db, 'accessiCliente', chiave), dati);
+      await batch.commit();
       console.log("handleAddRental: Noleggio salvato, ID:", docRef.id);
       
       // Update car status
@@ -2010,12 +2026,16 @@ const Dashboard = () => {
   const handleCompleteRental = async (rentalId: string, carId: string, rentalNotes: string = '', customerNotes: string = '') => {
     setIsSaving(true);
     try {
-      await updateDoc(doc(db, 'rentals', rentalId), { 
+      const noleggio = rentals.find(r => r.id === rentalId);
+      const batch = writeBatch(db);
+      batch.update(doc(db, 'rentals', rentalId), { 
         status: 'archived', 
         returned: true,
         rentalNotes,
         customerNotes
       });
+      if (noleggio?.accesso && noleggio.status === 'active') batch.update(doc(db, 'accessiCliente', noleggio.accesso), { status: 'archived' });
+      await batch.commit();
       if (carId) {
         await updateDoc(doc(db, 'cars', carId), { status: 'available' });
       }

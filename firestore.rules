@@ -18,7 +18,7 @@ service cloud.firestore {
 
     function isValidUser(data) {
       let requiredFields = ['uid', 'firstName', 'lastName', 'username', 'email', 'role'];
-      let optionalFields = ['rentName', 'whatsapp', 'airport', 'officeLocation', 'officePhoto', 'latitude', 'longitude', 'createdAt'];
+      let optionalFields = ['rentName', 'whatsapp', 'airport', 'officeLocation', 'officePhoto', 'latitude', 'longitude', 'createdAt', 'ztlInfo', 'pois'];
       return data.keys().hasAll(requiredFields) &&
              data.keys().hasOnly(requiredFields.concat(optionalFields)) &&
              data.firstName is string && data.firstName.size() > 0 && data.firstName.size() < 100 &&
@@ -31,10 +31,10 @@ service cloud.firestore {
     function isValidChat(data) {
       let requiredFields = ['sender', 'rentalUid', 'sessionId', 'originalText', 'translatedText', 'originalLang', 'targetLang', 'timestamp'];
       return data.keys().hasAll(requiredFields) &&
-             data.keys().hasOnly(requiredFields) &&
+             data.keys().hasOnly(requiredFields.concat(['accesso'])) &&
              data.sender in ['customer', 'rental'] &&
              data.originalText is string && data.originalText.size() > 0 && data.originalText.size() < 5000 &&
-             data.translatedText is string &&
+             data.translatedText is string && data.translatedText.size() < 10000 &&
              data.originalLang is string &&
              data.targetLang is string;
     }
@@ -50,7 +50,7 @@ service cloud.firestore {
 
     function isValidRental(data) {
       let requiredFields = ['rentalUid', 'carId', 'carPlate', 'carModel', 'customerName', 'customerPhone', 'endDate', 'status', 'createdAt'];
-      let optionalFields = ['returned', 'customerNotes', 'rentalNotes'];
+      let optionalFields = ['returned', 'customerNotes', 'rentalNotes', 'accesso'];
       return data.keys().hasAll(requiredFields) &&
              data.keys().hasOnly(requiredFields.concat(optionalFields)) &&
              data.rentalUid is string &&
@@ -62,7 +62,8 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow read: if isAuthenticated();
+      // Il profilo contiene l'email: lo vede solo il proprietario. Ai clienti va profiliPubblici.
+      allow read: if isOwner(userId) || isAdmin();
       
       // Allow creation: 
       // 1. User creating their own profile as 'client'
@@ -84,33 +85,107 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
 
-    match /chats/{chatId} {
-      // Rental can read messages for their agency
-      // Customer can read messages for their session
-      allow read: if (isAuthenticated() && (request.auth.uid == resource.data.rentalUid || isAdmin())) || 
-                     (resource.data.sessionId != null);
-      
-      // Customer can create (unauthenticated)
-      // Rental can create (authenticated)
-      allow create: if isValidChat(request.resource.data) && (
-        (request.resource.data.sender == 'customer') ||
-        (isAuthenticated() && (request.auth.uid == request.resource.data.rentalUid || isAdmin()) && request.resource.data.sender == 'rental')
-      );
+    // Dati dell'agenzia mostrati ai clienti nella guida
+    match /profiliPubblici/{userId} {
+      allow get: if true;
+      allow create, update: if isOwner(userId) && request.resource.data.keys().hasOnly(
+        ['rentName', 'whatsapp', 'airport', 'officeLocation', 'officePhoto', 'ztlInfo', 'pois']);
+      allow delete: if isOwner(userId) || isAdmin();
+    }
 
-      // Rental or Admin can delete their own chats
-      allow delete: if isAuthenticated() && (request.auth.uid == resource.data.rentalUid || isAdmin());
+    function diAgenzia(data) {
+      return isAuthenticated() && (request.auth.uid == data.rentalUid || isAdmin());
+    }
+
+    function accessoDi(chiave) {
+      return get(/databases/$(database)/documents/accessiCliente/$(chiave)).data;
+    }
+
+    // Il cliente può scrivere solo per un noleggio attivo di cui conosce targa e telefono
+    function clienteAttivo(chiave, data) {
+      return accessoDi(chiave).status == 'active' &&
+             accessoDi(chiave).rentalUid == data.rentalUid &&
+             accessoDi(chiave).customerPhone == data.sessionId;
+    }
+
+    match /chats/{chatId} {
+      allow read, delete: if diAgenzia(resource.data);
+      allow create: if isValidChat(request.resource.data) && (
+        (request.resource.data.sender == 'rental' && diAgenzia(request.resource.data)) ||
+        (request.resource.data.sender == 'customer' && clienteAttivo(request.resource.data.accesso, request.resource.data))
+      );
     }
 
     match /cars/{carId} {
-      allow read: if true; // Publicly readable for demo/client lookup
-      allow create, update: if isAuthenticated() && (request.auth.uid == request.resource.data.rentalUid || isAdmin()) && isValidCar(request.resource.data);
-      allow delete: if isAuthenticated() && (request.auth.uid == resource.data.rentalUid || isAdmin());
+      allow read, delete: if diAgenzia(resource.data);
+      allow create: if diAgenzia(request.resource.data) && isValidCar(request.resource.data);
+      allow update: if diAgenzia(resource.data) && diAgenzia(request.resource.data) && isValidCar(request.resource.data);
     }
 
     match /rentals/{rentalId} {
-      allow read: if true; // Publicly readable for client lookup
-      allow create, update: if isAuthenticated() && (request.auth.uid == request.resource.data.rentalUid || isAdmin()) && isValidRental(request.resource.data);
-      allow delete: if isAuthenticated() && (request.auth.uid == resource.data.rentalUid || isAdmin());
+      function accesso() {
+        return /databases/$(database)/documents/accessiCliente/$(resource.data.accesso);
+      }
+      allow read, delete: if diAgenzia(resource.data);
+      allow create: if diAgenzia(request.resource.data) && isValidRental(request.resource.data);
+      // Il cliente segnala solo la riconsegna, aggiornando nella stessa scrittura il proprio accesso.
+      allow update: if isValidRental(request.resource.data) && (
+        (diAgenzia(resource.data) && diAgenzia(request.resource.data)) ||
+        (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['returned', 'customerNotes']) &&
+          request.resource.data.returned == true &&
+          request.resource.data.customerNotes is string && request.resource.data.customerNotes.size() <= 2000 &&
+          resource.data.status == 'active' && 'accesso' in resource.data &&
+          get(accesso()).data.rentalId == rentalId &&
+          getAfter(accesso()).data.rev == get(accesso()).data.rev + 1)
+      );
+    }
+
+    // Accesso del cliente: l'id è TARGA_TELEFONO, si legge solo conoscendoli entrambi e non è elencabile.
+    match /accessiCliente/{chiave} {
+      allow get: if true;
+      allow list: if false;
+      allow create: if diAgenzia(request.resource.data) &&
+        chiave == request.resource.data.targaChiave + '_' + request.resource.data.customerPhone;
+      allow update: if (diAgenzia(resource.data) && diAgenzia(request.resource.data)) ||
+        // Targa e telefono riassegnati da un'altra agenzia dopo la fine del noleggio
+        (diAgenzia(request.resource.data) && resource.data.status != 'active' &&
+          chiave == request.resource.data.targaChiave + '_' + request.resource.data.customerPhone) ||
+        (resource.data.status == 'active' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['returned', 'customerNotes', 'rev']) &&
+          request.resource.data.rev == resource.data.rev + 1 &&
+          request.resource.data.returned == true &&
+          request.resource.data.customerNotes is string && request.resource.data.customerNotes.size() <= 2000);
+      allow delete: if diAgenzia(resource.data);
+
+      match /chats/{chatId} {
+        allow read: if true;
+        allow create: if isValidChat(request.resource.data) &&
+          clienteAttivo(chiave, request.resource.data) &&
+          (request.resource.data.sender == 'customer' || diAgenzia(request.resource.data));
+        allow delete: if diAgenzia(resource.data);
+      }
+    }
+
+    // Contatore AI giornaliero (uso): si può solo aumentare di 1, fino al limite. Vedi api/ai.ts.
+    match /accessiCliente/{chiave}/uso/{giorno} {
+      allow get: if accessoDi(chiave).status == 'active';
+      allow create: if accessoDi(chiave).status == 'active' && giorno.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['count']) && request.resource.data.count == 1;
+      allow update: if accessoDi(chiave).status == 'active'
+        && request.resource.data.keys().hasOnly(['count'])
+        && request.resource.data.count == resource.data.count + 1
+        && request.resource.data.count <= 100;
+    }
+
+    // Contatore AI giornaliero (days): si può solo aumentare di 1, fino al limite. Vedi api/ai.ts.
+    match /aiUsage/{userId}/days/{giorno} {
+      allow get: if isOwner(userId);
+      allow create: if isOwner(userId) && giorno.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.keys().hasOnly(['count']) && request.resource.data.count == 1;
+      allow update: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(['count'])
+        && request.resource.data.count == resource.data.count + 1
+        && request.resource.data.count <= 200;
     }
   }
 }
